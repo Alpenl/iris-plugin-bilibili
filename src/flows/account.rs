@@ -57,7 +57,8 @@ impl BilibiliPlugin {
                         item.cursor,
                         item.query,
                         item.filters,
-                        true,
+                        item.retried_wbi,
+                        item.empty_hops,
                         host,
                         now_secs,
                     ));

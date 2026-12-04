@@ -40,7 +40,10 @@ pub enum BrowseKind {
         tab: String,
         page_num: u32,
     },
-    Dynamic,
+    Dynamic {
+        page_num: u32,
+        prev_offset: Option<String>,
+    },
     FavFolders {
         query: Option<String>,
     },
@@ -74,7 +77,7 @@ pub enum BrowseKind {
 impl BrowseKind {
     pub fn requires_auth(&self) -> bool {
         match self {
-            Self::Dynamic
+            Self::Dynamic { .. }
             | Self::FavFolders { .. }
             | Self::FavItems { .. }
             | Self::BangumiFollow { .. }
@@ -221,6 +224,8 @@ pub fn plan_browse(
                 ("fresh_idx_1h", page_num.to_string()),
                 ("fresh_type", "4".into()),
                 ("feed_version", "V8".into()),
+                ("y_num", "5".into()),
+                ("web_location", "1430650".into()),
             ];
             let query_str = if let Some(mixin) = wbi.mixin() {
                 if now_secs == 0 {
@@ -271,8 +276,15 @@ pub fn plan_browse(
             if !session.is_authenticated() {
                 return Err("请先扫码或使用 Cookie 登录哔哩哔哩账号".into());
             }
-            let mut params = vec![("type", "video".into())];
-            if let Some(off) = cursor.filter(|s| !s.is_empty()) {
+            let (page_num, prev_offset) = parse_dynamic_cursor(cursor);
+            let mut params = vec![
+                ("timezone_offset", "-480".into()),
+                ("type", "video".into()),
+                ("platform", "web".into()),
+                ("page", page_num.to_string()),
+                ("features", "itemOpusStyle".into()),
+            ];
+            if let Some(off) = prev_offset.as_deref().filter(|s| !s.is_empty()) {
                 params.push(("offset", off.to_owned()));
             }
             Ok(BrowsePlan {
@@ -282,7 +294,10 @@ pub fn plan_browse(
                 ),
                 needs_wbi: false,
                 needs_mid: false,
-                kind: BrowseKind::Dynamic,
+                kind: BrowseKind::Dynamic {
+                    page_num,
+                    prev_offset,
+                },
             })
         }
         "favorites" => {
@@ -351,12 +366,23 @@ pub fn plan_browse(
             if !session.is_authenticated() {
                 return Err("请先登录哔哩哔哩账号以读取观看历史".into());
             }
-            let (max, view_at) = cursor.and_then(|c| c.split_once(':')).unwrap_or(("0", "0"));
+            let mut parts = cursor.unwrap_or("").splitn(3, ':');
+            let max = parts.next().filter(|s| !s.is_empty()).unwrap_or("0");
+            let view_at = parts.next().filter(|s| !s.is_empty()).unwrap_or("0");
+            let business = parts.next().filter(|s| !s.is_empty());
+            let mut params = vec![
+                ("ps", "20".into()),
+                ("max", max.to_owned()),
+                ("view_at", view_at.to_owned()),
+                ("type", "all".into()),
+            ];
+            if let Some(biz) = business {
+                params.push(("business", biz.to_owned()));
+            }
             Ok(BrowsePlan {
                 url: format!(
-                    "https://api.bilibili.com/x/web-interface/history/cursor?ps=20&max={}&view_at={}&type=all",
-                    wbi::encode_query_component(max),
-                    wbi::encode_query_component(view_at)
+                    "https://api.bilibili.com/x/web-interface/history/cursor?{}",
+                    wbi::unsigned_query(&params)
                 ),
                 needs_wbi: false,
                 needs_mid: false,
@@ -372,7 +398,7 @@ pub fn plan_browse(
             if tab == "following" && session.is_authenticated() {
                 Ok(BrowsePlan {
                     url: format!(
-                        "https://api.live.bilibili.com/xlive/web-ucenter/user/following?page={page_num}&page_size=20"
+                        "https://api.live.bilibili.com/xlive/web-ucenter/user/following?page={page_num}&page_size=20&ignoreRecord=1&hit_ab=true"
                     ),
                     needs_wbi: false,
                     needs_mid: false,
@@ -381,7 +407,7 @@ pub fn plan_browse(
             } else {
                 Ok(BrowsePlan {
                     url: format!(
-                        "https://api.live.bilibili.com/xlive/web-interface/v1/second/getListByArea?sort=online&page={page_num}&page_size=20"
+                        "https://api.live.bilibili.com/room/v3/Area/getRoomList?platform=web&parent_area_id=0&area_id=0&sort_type=online&page={page_num}&page_size=20"
                     ),
                     needs_wbi: false,
                     needs_mid: false,
@@ -394,6 +420,30 @@ pub fn plan_browse(
         }
         _ => Err("未知的哔哩哔哩数据源".into()),
     }
+}
+
+fn parse_dynamic_cursor(cursor: Option<&str>) -> (u32, Option<String>) {
+    let Some(raw) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (1, None);
+    };
+    if let Some((page_str, offset)) = raw.split_once(':')
+        && let Ok(page) = page_str.parse::<u32>()
+        && !offset.is_empty()
+    {
+        return (page.max(1), Some(offset.to_owned()));
+    }
+    (2, Some(raw.to_owned()))
+}
+
+fn cursor_dedup_key<'a>(source_id: &str, cursor: &'a str) -> &'a str {
+    if source_id == "dynamic"
+        && let Some((page_str, offset)) = cursor.split_once(':')
+        && page_str.parse::<u32>().is_ok()
+        && !offset.is_empty()
+    {
+        return offset;
+    }
+    cursor
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,25 +472,24 @@ pub fn dedup_browse_page(
     }
     let seen = browse_seen.entry(key.clone()).or_default();
     let cursors = browse_cursors.entry(key).or_default();
-    if let Some(c) = cursor {
+    let current_cursor_key = cursor.map(|c| cursor_dedup_key(source_id, c));
+    if let Some(c) = current_cursor_key {
         cursors.insert(c.to_owned());
     }
     page.entries.retain(|entry| {
         if seen.contains(&entry.id) {
             false
         } else {
-            if seen.len() < 2000 {
+            if seen.len() < 10_000 {
                 seen.insert(entry.id.clone());
             }
             true
         }
     });
-    if page
-        .next_page
-        .as_ref()
-        .is_some_and(|next| cursors.contains(next) || cursor == Some(next.as_str()))
-        || (cursor.is_some() && page.entries.is_empty())
-    {
+    if page.next_page.as_deref().is_some_and(|next| {
+        let next_key = cursor_dedup_key(source_id, next);
+        cursors.contains(next_key) || current_cursor_key == Some(next_key)
+    }) {
         page.next_page = None;
     }
 }

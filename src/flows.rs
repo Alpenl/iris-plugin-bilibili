@@ -20,6 +20,7 @@ use iris_plugin_sdk::{
 use std::collections::BTreeMap;
 
 const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
+const MAX_EMPTY_BROWSE_HOPS: u8 = 4;
 
 impl BilibiliPlugin {
     #[allow(clippy::too_many_arguments)]
@@ -33,6 +34,7 @@ impl BilibiliPlugin {
         query: Option<String>,
         filters: BTreeMap<String, String>,
         retried_wbi: bool,
+        empty_hops: u8,
         host: &mut impl Host,
         now_secs: u64,
     ) -> Vec<HostCommand> {
@@ -136,6 +138,8 @@ impl BilibiliPlugin {
                     cursor,
                     query,
                     filters,
+                    retried_wbi: true,
+                    empty_hops,
                 });
                 return Vec::new();
             }
@@ -162,6 +166,7 @@ impl BilibiliPlugin {
                 folder_id,
                 cursor,
                 filters,
+                empty_hops,
             },
             host,
         ) {
@@ -500,6 +505,7 @@ impl BilibiliPlugin {
                 folder_id,
                 cursor,
                 filters,
+                empty_hops,
             } => {
                 if account_epoch != self.account_epoch {
                     return vec![HostCommand::SourceError {
@@ -512,7 +518,7 @@ impl BilibiliPlugin {
                     if current_mixin.is_some() && current_mixin != used_mixin {
                         return self.begin_browse(
                             state, request_id, source_id, folder_id, cursor, query, filters, true,
-                            host, now_secs,
+                            empty_hops, host, now_secs,
                         );
                     }
                     self.wbi = WbiKeys::default();
@@ -530,6 +536,8 @@ impl BilibiliPlugin {
                             cursor,
                             query,
                             filters,
+                            retried_wbi: true,
+                            empty_hops,
                         });
                         return Vec::new();
                     }
@@ -558,6 +566,26 @@ impl BilibiliPlugin {
                             cursor.as_deref(),
                             &mut page,
                         );
+                        if page.entries.is_empty()
+                            && let Some(next_cursor) = page.next_page.clone()
+                        {
+                            if empty_hops < MAX_EMPTY_BROWSE_HOPS {
+                                return self.begin_browse(
+                                    state,
+                                    request_id,
+                                    source_id,
+                                    folder_id,
+                                    Some(next_cursor),
+                                    query,
+                                    filters,
+                                    retried_wbi,
+                                    empty_hops + 1,
+                                    host,
+                                    now_secs,
+                                );
+                            }
+                            page.next_page = None;
+                        }
                         let target = catalog::PageTarget {
                             account_epoch: self.account_epoch,
                             source: source_id,

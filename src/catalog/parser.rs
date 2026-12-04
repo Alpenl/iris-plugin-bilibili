@@ -3,17 +3,35 @@
 use super::{
     BrowseKind,
     cards::{
-        bangumi_filter, cover_resource, opt, parse_search_item, parse_season_folder,
+        bangumi_filter, cover_resource, opt, parse_mm_ss, parse_search_item, parse_season_folder,
         parse_video_card, strip_em,
     },
 };
 use crate::auth::sanitize_text;
 use iris_plugin_sdk::api::{
     SourceEntryKind,
-    v2::source::{SourceEntry, SourceFilter, SourcePage},
+    v2::{
+        WireU64,
+        source::{SourceEntry, SourceFilter, SourcePage},
+    },
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
+
+fn json_truthy(value: Option<&Value>) -> bool {
+    value.is_some_and(|v| v.as_bool() == Some(true) || v.as_u64() == Some(1))
+}
+
+fn json_id_str(value: Option<&Value>) -> Option<String> {
+    let v = value?;
+    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    v.as_u64()
+        .filter(|&n| n > 0)
+        .map(|n| n.to_string())
+        .or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n.to_string()))
+}
 
 pub fn parse_browse_response(
     source_id: &str,
@@ -58,14 +76,16 @@ pub fn parse_browse_response(
     match kind {
         BrowseKind::Recommend { page_num } => {
             title = "B站 · 首页推荐".into();
+            let mut raw_count = 0usize;
             if let Some(items) = data.get("item").and_then(Value::as_array) {
+                raw_count = items.len();
                 for item in items {
                     if let Some(entry) = parse_video_card(item) {
                         entries.push(entry);
                     }
                 }
             }
-            if !entries.is_empty() && *page_num < 50 {
+            if raw_count > 0 && *page_num < 50 {
                 next_page = Some((page_num + 1).to_string());
             }
         }
@@ -98,7 +118,9 @@ pub fn parse_browse_response(
                     opt("dm", "最多弹幕"),
                 ],
             });
+            let mut raw_count = 0usize;
             if let Some(items) = data.get("result").and_then(Value::as_array) {
+                raw_count = items.len();
                 for item in items {
                     if let Some(entry) = parse_search_item(search_type, item) {
                         entries.push(entry);
@@ -106,7 +128,7 @@ pub fn parse_browse_response(
                 }
             }
             let num_pages = data.get("numPages").and_then(Value::as_u64).unwrap_or(1) as u32;
-            if *page_num < num_pages && !entries.is_empty() {
+            if *page_num < num_pages && raw_count > 0 {
                 next_page = Some((page_num + 1).to_string());
             }
         }
@@ -127,31 +149,45 @@ pub fn parse_browse_response(
                     opt("rank_181", "影视排行"),
                 ],
             });
+            let mut raw_count = 0usize;
             if let Some(list) = data.get("list").and_then(Value::as_array) {
+                raw_count = list.len();
                 for item in list {
                     if let Some(entry) = parse_video_card(item) {
                         entries.push(entry);
                     }
                 }
             }
-            if tab == "popular"
-                && data.get("no_more").and_then(Value::as_bool) != Some(true)
-                && !entries.is_empty()
-            {
+            if tab == "popular" && !json_truthy(data.get("no_more")) && raw_count > 0 {
                 next_page = Some((page_num + 1).to_string());
             }
         }
-        BrowseKind::Dynamic => {
+        BrowseKind::Dynamic {
+            page_num,
+            prev_offset,
+        } => {
             title = "B站 · 关注动态".into();
+            let mut last_item_id = None;
             if let Some(items) = data.get("items").and_then(Value::as_array) {
                 for item in items {
+                    if let Some(id_str) = json_id_str(item.get("id_str")) {
+                        last_item_id = Some(id_str);
+                    }
                     let author = item
                         .pointer("/modules/module_author/name")
                         .and_then(Value::as_str)
                         .unwrap_or("");
+                    let pub_ts = item
+                        .pointer("/modules/module_author/pub_ts")
+                        .and_then(Value::as_u64)
+                        .filter(|&ts| ts > 0)
+                        .map(WireU64);
                     if let Some(archive) = item.pointer("/modules/module_dynamic/major/archive")
                         && let Some(mut entry) = parse_video_card(archive)
                     {
+                        if entry.modified_secs.is_none() {
+                            entry.modified_secs = pub_ts;
+                        }
                         if !author.is_empty() {
                             entry.subtitle = Some(match entry.subtitle {
                                 Some(sub) => format!("{author} · {sub}"),
@@ -159,15 +195,72 @@ pub fn parse_browse_response(
                             });
                         }
                         entries.push(entry);
+                    } else if let Some(pgc) = item.pointer("/modules/module_dynamic/major/pgc")
+                        && let Some(epid) =
+                            pgc.get("epid").and_then(Value::as_u64).filter(|&v| v > 0)
+                    {
+                        let ep_title = pgc
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("番剧更新");
+                        let badge = pgc
+                            .pointer("/badge/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let subtitle = match (author.is_empty(), badge.is_empty()) {
+                            (false, false) => Some(format!("{author} · {badge}")),
+                            (false, true) => Some(author.to_owned()),
+                            (true, false) => Some(badge.to_owned()),
+                            (true, true) => None,
+                        };
+                        entries.push(SourceEntry {
+                            id: format!("ep:{epid}"),
+                            name: strip_em(ep_title),
+                            kind: SourceEntryKind::Video,
+                            size: None,
+                            modified_secs: pub_ts,
+                            duration: pgc
+                                .get("duration_text")
+                                .and_then(Value::as_str)
+                                .and_then(parse_mm_ss),
+                            subtitle,
+                            variants: Vec::new(),
+                            thumbnail: cover_resource(pgc.get("cover").and_then(Value::as_str)),
+                        });
+                    } else if let Some(season) =
+                        item.pointer("/modules/module_dynamic/major/ugc_season")
+                        && let Some(aid) =
+                            season.get("aid").and_then(Value::as_u64).filter(|&v| v > 0)
+                    {
+                        let title_text = season
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("合集更新");
+                        entries.push(SourceEntry {
+                            id: format!("av{aid}"),
+                            name: strip_em(title_text),
+                            kind: SourceEntryKind::Video,
+                            size: None,
+                            modified_secs: pub_ts,
+                            duration: season
+                                .get("duration_text")
+                                .and_then(Value::as_str)
+                                .and_then(parse_mm_ss),
+                            subtitle: (!author.is_empty()).then(|| format!("{author} · 合集")),
+                            variants: Vec::new(),
+                            thumbnail: cover_resource(season.get("cover").and_then(Value::as_str)),
+                        });
                     }
                 }
             }
-            if data.get("has_more").and_then(Value::as_bool) == Some(true) {
-                next_page = data
-                    .get("offset")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+            if json_truthy(data.get("has_more"))
+                && let Some(offset) = json_id_str(data.get("offset")).or(last_item_id)
+                && prev_offset.as_deref() != Some(offset.as_str())
+                && *page_num < 100
+            {
+                next_page = Some(format!("{}:{offset}", page_num + 1));
             }
         }
         BrowseKind::FavFolders { query } => {
@@ -214,9 +307,11 @@ pub fn parse_browse_response(
                 .and_then(Value::as_str)
                 .unwrap_or("收藏夹")
                 .to_owned();
+            let mut raw_count = 0usize;
             if let Some(medias) = data.get("medias").and_then(Value::as_array) {
+                raw_count = medias.len();
                 for m in medias {
-                    if m.get("attr").and_then(Value::as_u64).unwrap_or(0) != 0 {
+                    if (m.get("attr").and_then(Value::as_u64).unwrap_or(0) & 1) != 0 {
                         continue;
                     }
                     let bvid = m.get("bvid").and_then(Value::as_str).unwrap_or("");
@@ -242,10 +337,7 @@ pub fn parse_browse_response(
                             SourceEntryKind::Video
                         },
                         size: None,
-                        modified_secs: m
-                            .get("pubtime")
-                            .and_then(Value::as_u64)
-                            .map(iris_plugin_sdk::api::v2::WireU64),
+                        modified_secs: m.get("pubtime").and_then(Value::as_u64).map(WireU64),
                         duration: m.get("duration").and_then(Value::as_f64),
                         subtitle: Some(if page_cnt > 1 {
                             format!("{upper} · {page_cnt}P 合集")
@@ -257,7 +349,7 @@ pub fn parse_browse_response(
                     });
                 }
             }
-            if data.get("has_more").and_then(Value::as_bool) == Some(true) && !entries.is_empty() {
+            if json_truthy(data.get("has_more")) && raw_count > 0 {
                 next_page = Some((page_num + 1).to_string());
             }
         }
@@ -270,7 +362,9 @@ pub fn parse_browse_response(
                 &format!("follow_{follow_type}"),
                 authenticated,
             ));
+            let mut raw_count = 0usize;
             if let Some(list) = data.get("list").and_then(Value::as_array) {
+                raw_count = list.len();
                 for s in list {
                     if let Some(entry) = parse_season_folder(s) {
                         entries.push(entry);
@@ -278,7 +372,7 @@ pub fn parse_browse_response(
                 }
             }
             let total = data.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
-            if page_num * 20 < total && !entries.is_empty() {
+            if page_num * 20 < total && raw_count > 0 {
                 next_page = Some((page_num + 1).to_string());
             }
         }
@@ -291,14 +385,16 @@ pub fn parse_browse_response(
                 &format!("index_{season_type}"),
                 authenticated,
             ));
+            let mut raw_count = 0usize;
             if let Some(list) = data.get("list").and_then(Value::as_array) {
+                raw_count = list.len();
                 for s in list {
                     if let Some(entry) = parse_season_folder(s) {
                         entries.push(entry);
                     }
                 }
             }
-            if data.get("has_next").and_then(Value::as_u64) == Some(1) && !entries.is_empty() {
+            if json_truthy(data.get("has_next")) && raw_count > 0 {
                 next_page = Some((page_num + 1).to_string());
             }
         }
@@ -392,7 +488,9 @@ pub fn parse_browse_response(
         }
         BrowseKind::History => {
             title = "B站 · 观看历史".into();
+            let mut raw_count = 0usize;
             if let Some(list) = data.get("list").and_then(Value::as_array) {
+                raw_count = list.len();
                 for item in list {
                     let hist = item.get("history").unwrap_or(&Value::Null);
                     let business = hist.get("business").and_then(Value::as_str).unwrap_or("");
@@ -428,10 +526,7 @@ pub fn parse_browse_response(
                         name,
                         kind: SourceEntryKind::Video,
                         size: None,
-                        modified_secs: item
-                            .get("view_at")
-                            .and_then(Value::as_u64)
-                            .map(iris_plugin_sdk::api::v2::WireU64),
+                        modified_secs: item.get("view_at").and_then(Value::as_u64).map(WireU64),
                         duration: item.get("duration").and_then(Value::as_f64),
                         subtitle: (!author.is_empty()).then(|| author.to_owned()),
                         variants: Vec::new(),
@@ -449,8 +544,17 @@ pub fn parse_browse_response(
             if let Some(cur) = data.get("cursor") {
                 let max = cur.get("max").and_then(Value::as_u64).unwrap_or(0);
                 let view_at = cur.get("view_at").and_then(Value::as_u64).unwrap_or(0);
-                if max > 0 && view_at > 0 && !entries.is_empty() {
-                    next_page = Some(format!("{max}:{view_at}"));
+                let biz = cur
+                    .get("business")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if max > 0 && view_at > 0 && raw_count > 0 {
+                    next_page = Some(if biz.is_empty() {
+                        format!("{max}:{view_at}")
+                    } else {
+                        format!("{max}:{view_at}:{biz}")
+                    });
                 }
             }
         }
@@ -466,14 +570,20 @@ pub fn parse_browse_response(
                 selected: Some(tab.clone()),
                 options: opts,
             });
+            let mut raw_count = 0usize;
             if let Some(list) = data.get("list").and_then(Value::as_array) {
+                raw_count = list.len();
                 for room in list {
                     if tab == "following"
                         && room.get("live_status").and_then(Value::as_u64) != Some(1)
                     {
                         continue;
                     }
-                    let Some(room_id) = room.get("roomid").and_then(Value::as_u64) else {
+                    let Some(room_id) = room
+                        .get("roomid")
+                        .or_else(|| room.get("room_id"))
+                        .and_then(Value::as_u64)
+                    else {
                         continue;
                     };
                     let room_title = room
@@ -484,6 +594,7 @@ pub fn parse_browse_response(
                     let area = room
                         .get("area_name")
                         .or_else(|| room.get("area_v2_name"))
+                        .or_else(|| room.get("area_v2_parent_name"))
                         .and_then(Value::as_str)
                         .unwrap_or("直播");
                     entries.push(SourceEntry {
@@ -496,15 +607,30 @@ pub fn parse_browse_response(
                         subtitle: Some(format!("{uname} · {area}")),
                         variants: Vec::new(),
                         thumbnail: cover_resource(
-                            room.get("cover")
+                            room.get("room_cover")
+                                .or_else(|| room.get("cover"))
+                                .or_else(|| room.get("user_cover"))
+                                .or_else(|| room.get("keyframe"))
                                 .or_else(|| room.get("system_cover"))
-                                .or_else(|| room.get("room_cover"))
                                 .and_then(Value::as_str),
                         ),
                     });
                 }
             }
-            if !entries.is_empty() && *page_num < 30 {
+            let has_more = if tab == "following" {
+                match data.get("totalPage").and_then(Value::as_u64) {
+                    Some(total_pages) => (*page_num as u64) < total_pages && *page_num < 50,
+                    None => raw_count > 0 && *page_num < 30,
+                }
+            } else {
+                match data.get("count").and_then(Value::as_u64) {
+                    Some(count) => {
+                        (*page_num as u64) * 20 < count && raw_count > 0 && *page_num < 50
+                    }
+                    None => raw_count > 0 && *page_num < 30,
+                }
+            };
+            if has_more {
                 next_page = Some((page_num + 1).to_string());
             }
         }

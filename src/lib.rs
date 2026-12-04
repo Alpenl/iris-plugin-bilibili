@@ -38,6 +38,8 @@ pub(crate) struct PendingWbiBrowse {
     pub cursor: Option<String>,
     pub query: Option<String>,
     pub filters: BTreeMap<String, String>,
+    pub retried_wbi: bool,
+    pub empty_hops: u8,
 }
 
 pub(crate) struct PendingWbiPlayurl {
@@ -71,6 +73,7 @@ pub(crate) enum HttpFlow {
         folder_id: Option<String>,
         cursor: Option<String>,
         filters: BTreeMap<String, String>,
+        empty_hops: u8,
     },
     ShortRedirect {
         request_id: Id,
@@ -253,12 +256,17 @@ impl BilibiliPlugin {
                     return Err(ErrorCode::QuotaExceeded);
                 }
                 let mut state = self.windows.remove(&window).unwrap_or_default();
+                let mut interrupted_browses = Vec::new();
                 if state.generation != generation {
+                    let same_context = state.generation.context == generation.context;
                     // The host has already revoked old-generation handles; clear local
                     // scoped tracking without calling host.close on stale IDs.
-                    state.discard_scoped();
-                    if state.generation.context != generation.context {
+                    interrupted_browses = state
+                        .discard_scoped(same_context && !state.account_reset, self.account_epoch);
+                    if !same_context {
                         state.browse_page = None;
+                        state.browse_seen.clear();
+                        state.browse_cursors.clear();
                     }
                     if state.generation.media != generation.media {
                         state.active_cid = None;
@@ -268,6 +276,28 @@ impl BilibiliPlugin {
                     state.generation = generation;
                 }
                 let mut commands = self.flush_account_reset(&mut state, Some(&body), host);
+                let cancelled_request = match &*body {
+                    HostEvent::RequestCancelled { request_id } => Some(*request_id),
+                    _ => None,
+                };
+                for browse in interrupted_browses {
+                    if Some(browse.request_id) == cancelled_request {
+                        continue;
+                    }
+                    commands.extend(self.begin_browse(
+                        &mut state,
+                        browse.request_id,
+                        browse.source_id,
+                        browse.folder_id,
+                        browse.cursor,
+                        browse.query,
+                        browse.filters,
+                        browse.retried_wbi,
+                        browse.empty_hops,
+                        host,
+                        now_secs,
+                    ));
+                }
                 commands.extend(self.handle_window(window, &mut state, *body, host, now_secs)?);
                 self.resume_interrupted_secret(&mut state, host);
                 self.windows.insert(window, state);
@@ -435,7 +465,7 @@ impl BilibiliPlugin {
                 query,
                 filters,
             } => Ok(self.begin_browse(
-                state, request_id, source_id, folder_id, page, query, filters, false, host,
+                state, request_id, source_id, folder_id, page, query, filters, false, 0, host,
                 now_secs,
             )),
             HostEvent::SourceResolve {

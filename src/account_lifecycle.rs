@@ -1,5 +1,5 @@
 //! Revoke account work before deleting credentials, including work in other windows.
-use crate::{BilibiliPlugin, WindowState, auth::StoredSession, ui};
+use crate::{BilibiliPlugin, HttpFlow, PendingWbiBrowse, WindowState, auth::StoredSession, ui};
 use iris_plugin_sdk::{
     api::v2::{
         HostCommand, HostEvent, Id,
@@ -27,12 +27,48 @@ pub(crate) enum InterruptedSecret {
 
 impl WindowState {
     /// Drop local scoped tracking after the host has already revoked old-generation handles,
-    /// recording any unacknowledged credential write so it is re-submitted in the new scope.
-    pub(super) fn discard_scoped(&mut self) {
-        self.http_jobs.clear();
+    /// recording any unacknowledged credential write so it is re-submitted in the new scope
+    /// and optionally returning live-context browse requests to re-issue.
+    pub(super) fn discard_scoped(
+        &mut self,
+        preserve_browses: bool,
+        account_epoch: u64,
+    ) -> Vec<PendingWbiBrowse> {
+        let old_http = std::mem::take(&mut self.http_jobs);
+        let old_wbi = std::mem::take(&mut self.pending_wbi_browse);
+        let mut preserved = Vec::new();
+        if preserve_browses {
+            for job in old_http.into_values() {
+                if let HttpFlow::Browse {
+                    account_epoch: job_epoch,
+                    request_id,
+                    source_id,
+                    retried_wbi,
+                    query,
+                    folder_id,
+                    cursor,
+                    filters,
+                    empty_hops,
+                    ..
+                } = job.flow
+                    && job_epoch == account_epoch
+                {
+                    preserved.push(PendingWbiBrowse {
+                        request_id,
+                        source_id,
+                        folder_id,
+                        cursor,
+                        query,
+                        filters,
+                        retried_wbi,
+                        empty_hops,
+                    });
+                }
+            }
+            preserved.extend(old_wbi);
+        }
         self.sub_jobs.clear();
         self.pending_subtitles.clear();
-        self.pending_wbi_browse.clear();
         self.pending_wbi_playurl.clear();
         if let Some((_, account_epoch, session, close_modal)) = self.secret_write_op.take() {
             self.interrupted_secret = Some(InterruptedSecret::Login {
@@ -54,6 +90,7 @@ impl WindowState {
             }
         }
         self.needs_wbi_player_v2 = false;
+        preserved
     }
 
     pub(super) fn clear_scoped(&mut self, host: &mut impl Host) {

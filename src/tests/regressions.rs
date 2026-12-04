@@ -797,3 +797,467 @@ fn cold_start_wbi_browse_and_playurl_wait_for_nav_and_stale_403_preserves_refres
         matches!(retry_704_task, Task::HttpStart { url, .. } if url.contains("wbi/index/top/feed/rcmd") && url.contains("w_rid="))
     );
 }
+
+#[test]
+fn dynamic_pagination_advances_across_four_pages_auto_hops_empty_and_stops_on_repeated_offset() {
+    let mut plugin = BilibiliPlugin {
+        session: StoredSession::parse_cookie_input("SESSDATA=dyn_sess; DedeUserID=42", "dev")
+            .unwrap(),
+        ..Default::default()
+    };
+    let mut host = MockHost::default();
+    let filters = BTreeMap::new();
+
+    // Page 1: verifies web/page/features params + archive duration_text/stat.play/pub_ts + major/pgc.
+    plugin
+        .event(
+            request(901, "dynamic", None, None, &filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (p1_op, p1_task) = host.pop();
+    let Task::HttpStart { url: u1, .. } = p1_task else {
+        panic!("expected dynamic page 1 HttpStart");
+    };
+    assert!(u1.contains("type=video"));
+    assert!(u1.contains("platform=web"));
+    assert!(u1.contains("page=1"));
+    assert!(u1.contains("features=itemOpusStyle"));
+    assert!(u1.contains("timezone_offset=-480"));
+    assert!(!u1.contains("&offset="));
+
+    let page1 = page(feed_http(
+        &mut plugin,
+        &mut host,
+        p1_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "offset": "1001",
+                "items": [
+                    {
+                        "id_str": "1000",
+                        "modules": {
+                            "module_author": {"name": "UP甲", "pub_ts": 1_700_000_100},
+                            "module_dynamic": {
+                                "major": {
+                                    "archive": {
+                                        "bvid": "BV1D1aaaaaaa",
+                                        "title": "动态视频1",
+                                        "cover": "https://i0.hdslb.com/bfs/archive/1.jpg",
+                                        "duration_text": "05:30",
+                                        "stat": {"play": "12.3万"}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "id_str": "1001",
+                        "modules": {
+                            "module_author": {"name": "番剧官号", "pub_ts": 1_700_000_050},
+                            "module_dynamic": {
+                                "major": {
+                                    "pgc": {
+                                        "epid": 888,
+                                        "title": "第1话",
+                                        "cover": "https://i0.hdslb.com/bfs/bangumi/888.jpg",
+                                        "badge": {"text": "番剧"}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(page1.entries.len(), 2);
+    assert_eq!(page1.entries[0].id, "BV1D1aaaaaaa");
+    assert_eq!(page1.entries[0].duration, Some(330.0));
+    assert_eq!(
+        page1.entries[0].modified_secs,
+        Some(iris_plugin_sdk::api::v2::WireU64(1_700_000_100))
+    );
+    assert!(
+        page1.entries[0]
+            .subtitle
+            .as_deref()
+            .is_some_and(|s| s.contains("UP甲") && s.contains("12.3万播放"))
+    );
+    assert_eq!(page1.entries[1].id, "ep:888");
+    assert_eq!(page1.next_page.as_deref(), Some("2:1001"));
+
+    // Page 2 returns only already-seen items -> plugin auto-hops internally to page 3 on the same request_id.
+    plugin
+        .event(
+            request(902, "dynamic", None, page1.next_page, &filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (p2_op, p2_task) = host.pop();
+    assert!(
+        matches!(p2_task, Task::HttpStart { url, .. } if url.contains("page=2") && url.contains("offset=1001"))
+    );
+    let hop_cmds = feed_http(
+        &mut plugin,
+        &mut host,
+        p2_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "offset": "1002",
+                "items": [{
+                    "id_str": "1002",
+                    "modules": {
+                        "module_author": {"name": "UP甲"},
+                        "module_dynamic": {
+                            "major": {"archive": {"bvid": "BV1D1aaaaaaa", "title": "重复视频"}}
+                        }
+                    }
+                }]
+            }
+        }))
+        .unwrap(),
+    );
+    assert!(
+        hop_cmds.is_empty(),
+        "empty deduplicated page with advancing offset must auto-hop instead of ending pagination"
+    );
+    let (p3_op, p3_task) = host.pop();
+    assert!(
+        matches!(p3_task, Task::HttpStart { url, .. } if url.contains("page=3") && url.contains("offset=1002"))
+    );
+    let page3 = page(feed_http(
+        &mut plugin,
+        &mut host,
+        p3_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "offset": "1003",
+                "items": [{
+                    "id_str": "1003",
+                    "modules": {
+                        "module_author": {"name": "UP乙"},
+                        "module_dynamic": {
+                            "major": {"archive": {"bvid": "BV1D3ccccccc", "title": "动态视频3"}}
+                        }
+                    }
+                }]
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(page3.entries.len(), 1);
+    assert_eq!(page3.entries[0].id, "BV1D3ccccccc");
+    assert_eq!(page3.next_page.as_deref(), Some("4:1003"));
+
+    // Page 4 returns a previously seen raw offset ("1002") -> dedup catches it even though page=5!
+    plugin
+        .event(
+            request(903, "dynamic", None, page3.next_page, &filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (p4_op, p4_task) = host.pop();
+    assert!(
+        matches!(p4_task, Task::HttpStart { url, .. } if url.contains("page=4") && url.contains("offset=1003"))
+    );
+    let page4 = page(feed_http(
+        &mut plugin,
+        &mut host,
+        p4_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "offset": "1002",
+                "items": [{
+                    "id_str": "1004",
+                    "modules": {
+                        "module_author": {"name": "UP丙"},
+                        "module_dynamic": {
+                            "major": {"archive": {"bvid": "BV1D4ddddddd", "title": "动态视频4"}}
+                        }
+                    }
+                }]
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(page4.entries.len(), 1);
+    assert_eq!(page4.entries[0].id, "BV1D4ddddddd");
+    assert!(
+        page4.next_page.is_none(),
+        "repeated raw upstream offset must terminate pagination cleanly"
+    );
+}
+
+#[test]
+fn live_hot_uses_room_v3_and_following_auto_hops_offline_pages() {
+    let mut plugin = BilibiliPlugin {
+        session: StoredSession::parse_cookie_input("SESSDATA=live_sess; DedeUserID=42", "dev")
+            .unwrap(),
+        ..Default::default()
+    };
+    let mut host = MockHost::default();
+
+    // 1. Hot live rooms use `/room/v3/Area/getRoomList` and paginate via `count`.
+    let hot_filters = BTreeMap::from([("tab".into(), "hot".into())]);
+    plugin
+        .event(
+            request(910, "live", None, None, &hot_filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (hot1_op, hot1_task) = host.pop();
+    assert!(
+        matches!(hot1_task, Task::HttpStart { url, .. } if url.contains("/room/v3/Area/getRoomList") && url.contains("page=1"))
+    );
+    let hot1 = page(feed_http(
+        &mut plugin,
+        &mut host,
+        hot1_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "count": 35,
+                "list": [{"roomid": 1001, "title": "热门1", "uname": "主播1", "area_name": "游戏"}]
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(hot1.entries.len(), 1);
+    assert_eq!(hot1.next_page.as_deref(), Some("2"));
+
+    plugin
+        .event(
+            request(911, "live", None, hot1.next_page, &hot_filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (hot2_op, hot2_task) = host.pop();
+    assert!(
+        matches!(hot2_task, Task::HttpStart { url, .. } if url.contains("/room/v3/Area/getRoomList") && url.contains("page=2"))
+    );
+    let hot2 = page(feed_http(
+        &mut plugin,
+        &mut host,
+        hot2_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "count": 35,
+                "list": [{"roomid": 1002, "title": "热门2", "uname": "主播2", "area_name": "娱乐"}]
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(hot2.entries.len(), 1);
+    assert!(hot2.next_page.is_none());
+
+    // 2. Following live rooms auto-hop past an all-offline page when `page < totalPage`.
+    let follow_filters = BTreeMap::from([("tab".into(), "following".into())]);
+    plugin
+        .event(
+            request(912, "live", None, None, &follow_filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (f1_op, f1_task) = host.pop();
+    assert!(
+        matches!(f1_task, Task::HttpStart { url, .. } if url.contains("ignoreRecord=1") && url.contains("hit_ab=true") && url.contains("page=1"))
+    );
+    let f1_cmds = feed_http(
+        &mut plugin,
+        &mut host,
+        f1_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "totalPage": 2,
+                "list": [{"roomid": 2001, "title": "未开播", "uname": "离线UP", "live_status": 0}]
+            }
+        }))
+        .unwrap(),
+    );
+    assert!(f1_cmds.is_empty());
+    let (f2_op, f2_task) = host.pop();
+    assert!(matches!(f2_task, Task::HttpStart { url, .. } if url.contains("page=2")));
+    let f2 = page(feed_http(
+        &mut plugin,
+        &mut host,
+        f2_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "totalPage": 2,
+                "list": [{"roomid": 2002, "title": "正在直播", "uname": "开播UP", "live_status": 1}]
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(f2.entries.len(), 1);
+    assert_eq!(f2.entries[0].id, "live:2002");
+    assert!(f2.next_page.is_none());
+}
+
+#[test]
+fn history_preserves_business_cursor_favorites_uses_attr_bitmask_and_media_advance_reissues_browse()
+{
+    let mut plugin = BilibiliPlugin {
+        session: StoredSession::parse_cookie_input("SESSDATA=hist_sess; DedeUserID=42", "dev")
+            .unwrap(),
+        ..Default::default()
+    };
+    let mut host = MockHost::default();
+    let filters = BTreeMap::new();
+
+    // 1. History preserves `business` in next_page cursor and passes it on page 2.
+    plugin
+        .event(
+            request(920, "history", None, None, &filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (h1_op, _) = host.pop();
+    let h1 = page(feed_http(
+        &mut plugin,
+        &mut host,
+        h1_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "cursor": {"max": 500, "view_at": 1_700_000_000, "business": "archive"},
+                "list": [{"title": "历史1", "author_name": "UP1", "history": {"business": "archive", "bvid": "BV1H1aaaaaaa"}}]
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(h1.next_page.as_deref(), Some("500:1700000000:archive"));
+    plugin
+        .event(
+            request(921, "history", None, h1.next_page, &filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (h2_op, h2_task) = host.pop();
+    assert!(
+        matches!(h2_task, Task::HttpStart { url, .. } if url.contains("max=500") && url.contains("view_at=1700000000") && url.contains("business=archive"))
+    );
+    let h2 = page(feed_http(
+        &mut plugin,
+        &mut host,
+        h2_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "cursor": {"max": 0, "view_at": 0, "business": ""},
+                "list": [{"title": "历史2", "author_name": "UP2", "history": {"business": "archive", "bvid": "BV1H2bbbbbbb"}}]
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(h2.entries.len(), 1);
+    assert_eq!(h2.entries[0].id, "BV1H2bbbbbbb");
+    assert!(h2.next_page.is_none());
+
+    // 2. Favorites uses `(attr & 1) != 0` bitmask: attr=2 stays visible while attr=9 is filtered.
+    plugin
+        .event(
+            request(922, "favorites", Some("fav:99"), None, &filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (fav_op, _) = host.pop();
+    let fav = page(feed_http(
+        &mut plugin,
+        &mut host,
+        fav_op,
+        200,
+        vec![],
+        &serde_json::to_vec(&json!({
+            "code": 0,
+            "data": {
+                "info": {"title": "默认收藏夹"},
+                "has_more": false,
+                "medias": [
+                    {"bvid": "BV1F1aaaaaaa", "title": "有效视频", "attr": 2, "page": 1, "upper": {"name": "UP"}},
+                    {"bvid": "BV1F2bbbbbbb", "title": "已失效视频", "attr": 9, "page": 1, "upper": {"name": "UP"}}
+                ]
+            }
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(fav.entries.len(), 1);
+    assert_eq!(fav.entries[0].id, "BV1F1aaaaaaa");
+
+    // 3. Media-only generation advance re-issues in-flight browse in the new generation cleanly.
+    host.closed.clear();
+    plugin
+        .event(
+            request(923, "popular", None, None, &filters),
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let (stale_op, _) = host.pop();
+    let next_gen = Generation {
+        media: Id(1),
+        ..Generation::default()
+    };
+    plugin
+        .event(
+            HostEvent::Window {
+                window: Id(1),
+                generation: next_gen,
+                body: Box::new(HostEvent::StateChanged {
+                    generation: next_gen,
+                    snapshot: Default::default(),
+                }),
+            },
+            &mut host,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    assert!(host.closed.is_empty());
+    let (reissued_op, reissued_task) = host.pop();
+    assert_ne!(reissued_op, stale_op);
+    assert!(
+        matches!(reissued_task, Task::HttpStart { url, .. } if url.contains("/x/web-interface/popular"))
+    );
+}

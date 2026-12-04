@@ -25,19 +25,42 @@ pub(super) fn parse_video_card(item: &Value) -> Option<SourceEntry> {
     let views = item
         .pointer("/stat/view")
         .and_then(Value::as_u64)
-        .or_else(|| item.get("play").and_then(Value::as_u64));
-    let videos = item.get("videos").and_then(Value::as_u64).unwrap_or(1);
-    let duration = item.get("duration").and_then(Value::as_f64).or_else(|| {
-        item.get("duration")
+        .or_else(|| item.get("play").and_then(Value::as_u64))
+        .or_else(|| item.pointer("/stat/play").and_then(Value::as_u64));
+    let views_text = if views.is_none() {
+        item.pointer("/stat/play")
             .and_then(Value::as_str)
-            .and_then(parse_mm_ss)
-    });
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "-")
+    } else {
+        None
+    };
+    let videos = item.get("videos").and_then(Value::as_u64).unwrap_or(1);
+    let duration = item
+        .get("duration")
+        .and_then(Value::as_f64)
+        .or_else(|| {
+            item.get("duration")
+                .and_then(Value::as_str)
+                .and_then(parse_mm_ss)
+        })
+        .or_else(|| {
+            item.get("duration_text")
+                .and_then(Value::as_str)
+                .and_then(parse_mm_ss)
+        });
     let mut sub_parts = Vec::new();
     if !owner.is_empty() {
         sub_parts.push(owner.to_owned());
     }
     if let Some(v) = views {
         sub_parts.push(format!("{}播放", format_count(v)));
+    } else if let Some(text) = views_text {
+        if text.ends_with("播放") {
+            sub_parts.push(text.to_owned());
+        } else {
+            sub_parts.push(format!("{text}播放"));
+        }
     }
     if videos > 1 {
         sub_parts.push(format!("{videos}P"));
@@ -198,7 +221,7 @@ pub fn strip_em(raw: &str) -> String {
         .replace("&#39;", "'")
 }
 
-fn parse_mm_ss(raw: &str) -> Option<f64> {
+pub(super) fn parse_mm_ss(raw: &str) -> Option<f64> {
     let mut parts = raw.rsplit(':');
     let secs: f64 = parts.next()?.parse().ok()?;
     let mins: f64 = parts.next()?.parse().ok()?;
